@@ -1,0 +1,108 @@
+name: Repo Hygiene
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - 'feat/**'
+      - 'feature/**'
+      - 'fix/**'
+      - 'release/**'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    env:
+      PUBLIC_REPO: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Scan tracked files for forbidden paths, secrets, and public leaks
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          FORBIDDEN = re.compile(
+              r"(?:^|/)\.env(?:$|\.)|(?:^|/)[^/]+\.env$|(?:^|/)\.dev\.vars(?:$|\.)|"
+              r"\.(?:pem|key|p12|pfx|jks|tfstate|tfstate\.backup)$|(?:^|/)\.terraform(?:/|$)|"
+              r"(?:^|/)(?:credentials\.json|[^/]+_state\.json|id_rsa|id_ed25519)$|"
+              r"(?:^|/)\.security-audit/receipts\.json$|(?:^|/)\.qa-unverified\.json$|"
+              r"(?:^|/)(?:\.pop-res|\.gemini|stitch-output|\.claude|\.cursor|\.windsurf|\.codex|\.t3|\.kilo|\.kilocode|\.crush|\.playwright-mcp)(?:/|$)|"
+              r"(?:^|/)(?:claude\.local\.md|\.cursorrules|\.windsurfrules|\.mcp\.json|\.aider[^/]*)$|"
+              r"(?:^|/)(?:tmp|temp|\.tmp|\.temp|scratch|_scratch|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|playwright-report|test-results|\.playwright|node_modules|\.venv|\.next|\.vercel|\.wrangler)(?:/|$)|"
+              r"(?:^|/)(?:\.ds_store|thumbs\.db)$|"
+              r"\.(?:pyc|pyo|swp|swo|bak|orig|tmp|log|sqlite|sqlite3|sqlite-wal|sqlite-shm|db-wal|db-shm|crx)$",
+              re.I,
+          )
+          ALLOWED_ENV = re.compile(r"(?:^|/)(?:\.|[^/]+\.)?env\.(?:example|sample|template)$", re.I)
+          PUBLIC_FORBIDDEN = re.compile(
+              r"(?:^|/)(?:agents\.md|claude\.md|gemini\.md|design\.md|handoff\.md|glossary\.md|check\.sh|implementation_plan\.md|task\.md|walkthrough\.md)$|"
+              r"(?:^|/)(?:\.agents|\.agent|\.ai-context|\.security-audit)(?:/|$)|"
+              r"(?:^|/)docs/(?:ship-checklist-|launch-kit-|bot-directive\.md)|"
+              r"(?:^|/)attached_assets/pasted-.*\.txt$",
+              re.I,
+          )
+          PUBLIC_HOST = re.compile(
+              r"/(?:home|Users)/anhdhnguyen\b|[A-Za-z]:\\Users\\anhdh|\bonedragon-os\b|\bSHIP_PLAYBOOK_TEMPLATE\.md\b",
+              re.I,
+          )
+          SECRETS = (
+              ("openai", re.compile(r"\bsk-(?:live|proj|test)-[A-Za-z0-9_-]{12,}\b")),
+              ("stripe", re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+              ("github", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b")),
+              ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+              ("slack", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+              ("aws", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("gcp", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
+              ("notion", re.compile(r"\bntn_[A-Za-z0-9]{20,}\b")),
+              ("telegram", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b")),
+              ("db_url", re.compile(r"\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis)://[^:\s/@]+:[^@\s/]{8,}@")),
+              ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+          )
+          PLACEHOLDER = re.compile(r"(?i)(?:placeholder|example|dummy|redacted|fake|changeme|sample|xxx+)")
+          EXEMPT = {"scripts/release-gate.py", ".github/workflows/repo-hygiene.yml"}
+          BIN_EXT = {".png",".jpg",".jpeg",".gif",".webp",".ico",".woff",".woff2",".ttf",".zip",".gz",".xz",".tar",".7z",".so",".dll",".exe",".bin",".wasm",".pyc",".mp3",".mp4",".webm",".wav",".pdf",".parquet",".duckdb"}
+          is_pub = os.environ.get("PUBLIC_REPO", "false").lower() == "true"
+
+          files = subprocess.check_output(["git", "-c", "core.quotePath=false", "ls-files"], text=True).splitlines()
+          fails = []
+          for rel in files:
+              if FORBIDDEN.search(rel) and not ALLOWED_ENV.search(rel):
+                  fails.append(f"FORBIDDEN_PATH:{rel}")
+              if is_pub and PUBLIC_FORBIDDEN.search(rel):
+                  fails.append(f"PUBLIC_FORBIDDEN_PATH:{rel}")
+              if rel in EXEMPT or Path(rel).suffix.lower() in BIN_EXT:
+                  continue
+              p = Path(rel)
+              if not p.is_file() or p.is_symlink() or p.stat().st_size > 2 * 1024 * 1024:
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  continue
+              txt = raw.decode("utf-8", errors="replace")
+              for sname, spat in SECRETS:
+                  for m in spat.finditer(txt):
+                      if not PLACEHOLDER.search(m.group(0)):
+                          fails.append(f"SECRET_LEAK:{sname}:{rel}")
+                          break
+              if is_pub and PUBLIC_HOST.search(txt):
+                  fails.append(f"PUBLIC_HOST_LEAK:{rel}")
+          if fails:
+              for f in fails:
+                  print("FAIL:", f, file=sys.stderr)
+              sys.exit(1)
+          print(f"REPO_HYGIENE_OK: {len(files)} tracked files clean (public={is_pub})")
+          PY
